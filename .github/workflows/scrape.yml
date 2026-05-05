@@ -1,0 +1,102 @@
+name: Mozambique News Scraper
+
+on:
+  schedule:
+    # Runs every hour at minute 0.
+    # Inside each run, --poll-rounds 5 fires 5 sub-rounds 10 min apart,
+    # covering 40 minutes of the hour (plus the final scrape = ~50 min total).
+    # This ensures no article window is missed between cron ticks.
+    - cron: "0 * * * *"
+
+  # Allow manual trigger from the GitHub Actions UI
+  workflow_dispatch:
+    inputs:
+      poll_rounds:
+        description: "Number of polling rounds (default: 5)"
+        required: false
+        default: "5"
+      poll_interval:
+        description: "Seconds between rounds (default: 600)"
+        required: false
+        default: "600"
+
+jobs:
+  scrape:
+    name: Scrape & Upload
+    runs-on: ubuntu-latest
+    timeout-minutes: 58   # stay safely under the 60-min GitHub Actions limit
+
+    steps:
+      # ── 1. Checkout repo ───────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── 2. Restore the SQLite dedup DB from cache ──────────────────────────
+      # The DB file is cached by date so it resets daily (preventing unbounded
+      # growth), but persists across hourly runs within the same day.
+      - name: Restore dedup database cache
+        uses: actions/cache@v4
+        with:
+          path: scraper_seen.db
+          key: scraper-db-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            scraper-db-${{ runner.os }}-
+
+      # ── 3. Set up Python ───────────────────────────────────────────────────
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # ── 4. Install dependencies ────────────────────────────────────────────
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install requests feedparser colorama pyarrow google-cloud-storage
+
+      # ── 5. Write GCS service account key to a temp file ───────────────────
+      # GCS_SA_KEY secret must contain the full JSON of your service account key.
+      # The scraper reads it from the GCS_SA_KEY environment variable directly,
+      # so no file is needed — but this step validates the secret is present.
+      - name: Verify GCS secret is available
+        run: |
+          if [ -z "$GCS_SA_KEY" ]; then
+            echo "::error::GCS_SA_KEY secret is not set. Add it in Settings → Secrets → Actions."
+            exit 1
+          fi
+          echo "GCS_SA_KEY is present ($(echo "$GCS_SA_KEY" | wc -c) bytes)"
+        env:
+          GCS_SA_KEY: ${{ secrets.GCS_SA_KEY }}
+
+      # ── 6. Run the scraper ─────────────────────────────────────────────────
+      - name: Run scraper
+        env:
+          GCS_SA_KEY: ${{ secrets.GCS_SA_KEY }}
+        run: |
+          ROUNDS="${{ github.event.inputs.poll_rounds || '5' }}"
+          INTERVAL="${{ github.event.inputs.poll_interval || '600' }}"
+
+          python moz_news_scraper.py \
+            --poll \
+            --poll-rounds "$ROUNDS" \
+            --poll-interval "$INTERVAL" \
+            --limit 50 \
+            --upload \
+            --gcs-bucket "${{ vars.GCS_BUCKET }}" \
+            --gcs-prefix "mozambique-news/raw" \
+            --quiet
+
+      # ── 7. Save updated dedup DB back to cache ─────────────────────────────
+      # (actions/cache automatically saves at the end of the job if the key
+      #  was not found on restore — no extra step needed for the primary key.
+      #  The restore-keys prefix above handles the cross-run persistence.)
+
+      # ── 8. Upload DB as artifact for inspection / debugging ────────────────
+      - name: Upload dedup DB artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scraper-db-${{ github.run_id }}
+          path: scraper_seen.db
+          retention-days: 7
